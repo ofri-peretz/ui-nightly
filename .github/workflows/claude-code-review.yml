@@ -1,0 +1,143 @@
+name: Claude Code Review
+
+# AI code review on pull requests, powered by anthropics/claude-code-action.
+#
+# Activation: the job no-ops (green) until the CLAUDE_CODE_OAUTH_TOKEN secret
+# exists, so this file is safe to merge before the secret + Claude GitHub App
+# are wired. To enable:
+#   1. Install the Claude GitHub App: https://github.com/apps/claude
+#   2. Generate a token locally: `claude setup-token`
+#   3. Add it as the repo secret CLAUDE_CODE_OAUTH_TOKEN
+#
+# Billing: draws on the owner's Claude subscription monthly programmatic credit.
+# With "extra usage" disabled (the default, Settings -> Usage), runs simply stop
+# when the monthly credit is exhausted -- no overage is ever charged.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  # One review per PR; cancel an in-flight review when a newer commit lands.
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write
+
+jobs:
+  review:
+    # Skip draft PRs -- review once a PR is opened or marked ready for review.
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check for Claude token
+        id: token
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Claude review skipped::CLAUDE_CODE_OAUTH_TOKEN is not set. Add the secret and install the Claude GitHub App to enable automated reviews."
+          fi
+
+      - name: Checkout repository
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          # triggerlist diffs base...HEAD, so the merge base has to be here.
+          fetch-depth: 0
+
+      # `triggerlist brief` reads the rules from the base branch and fails when it has none, as on
+      # the pull request that adds them: that one run skips the review instead of going red.
+      - name: Does the base branch have the review rules?
+        id: rules
+        if: steps.token.outputs.present == 'true'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          if git cat-file -e "origin/$BASE_REF:.sdlc/checklist.yaml" && git cat-file -e "origin/$BASE_REF:REVIEW.md"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Claude review skipped::$BASE_REF has no .sdlc/checklist.yaml or REVIEW.md yet."
+          fi
+
+      # triggerlist needs Node 22.13+.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.rules.outputs.present == 'true'
+        with:
+          node-version-file: .nvmrc
+
+      # triggerlist (burgee): the reviewer reads REVIEW.md and .sdlc/checklist.yaml from the base
+      # branch, the checklist items this diff fires, and its own findings from the previous round.
+      #
+      # --max-turns: 20 was not enough for a corpus-wide change. The first run against a 102-file
+      # PR died with `error_max_turns` after 21 turns, having read the diff but never posted its
+      # summary. Reading a file costs about a turn, so 60 is sized for the largest PR this repo
+      # realistically sees. claude-args is a command-line string, not YAML: keep comments here.
+      - name: Claude Code Review
+        if: steps.rules.outputs.present == 'true'
+        uses: ofri-peretz/burgee/.github/actions/triggerlist-review@5aa232997a1dc85c888c6783b3e531d8ac92b798 # burgee main after #1861
+        with:
+          claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          triggerlist: npx --yes triggerlist@0.3.0
+          claude-args: |
+            --model claude-sonnet-4-6
+            --max-turns 60
+          preamble: |
+            Review this pull request. First read the repository's CLAUDE.md /
+            AGENTS.md and honour its conventions and contracts. REVIEW.md, in
+            the brief below, holds the review passes in severity order.
+
+            Prioritise, in order:
+
+            1. Correctness & security -- real bugs, broken edge cases,
+               regressions, and security issues (injection, unsafe input
+               handling, secret leakage, ReDoS, auth/access mistakes). Map
+               security findings to a CWE when you can.
+            2. Tests & regressions -- if a change fixes a bug or adds behaviour
+               without a test that would fail on the old code, flag it.
+            3. Public-API & docs drift -- exported or interface changes that
+               don't update the matching docs, types, or README, and CLAUDE.md
+               statements made stale by the change.
+
+            On a large diff, triage before you read: group mechanical or
+            repeated changes (a corpus-wide rename, a formatting sweep) and
+            sample two or three files to confirm the pattern rather than
+            opening every one. Spend the depth on the files that carry logic.
+
+            Be precise and low-noise: cap nits -- prefer a single summary line
+            over many inline style comments. If you find no blocking issues,
+            say so plainly.
+
+
+  # Outsiders' fork PRs never see secrets under `pull_request`. A workflow that reads the Claude
+  # token and runs on an event an outsider can start (a comment, an issue, pull_request_target)
+  # would hand them our quota, so this job fails the PR that adds one. No secrets, runs always.
+  trigger-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: No Claude-token workflow runs on an outsider's event
+        shell: ruby {0}
+        run: |
+          require "yaml"
+          bad_events = %w[pull_request_target issue_comment issues pull_request_review
+                          pull_request_review_comment discussion discussion_comment workflow_run]
+          bad = Dir[".github/workflows/*.{yml,yaml}"].flat_map do |f|
+            src = File.read(f, encoding: "UTF-8")
+            next [] unless src.match?(/CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY/)
+            doc = YAML.safe_load(src, aliases: true) || {}
+            on = doc.key?("on") ? doc["on"] : doc[true] # YAML 1.1 reads a bare `on` key as true
+            events = on.is_a?(Hash) ? on.keys : Array(on)
+            (events.map(&:to_s) & bad_events).map { |e| "::error file=#{f}::`#{e}` lets an outsider start a run that holds the Claude token" }
+          end
+          puts bad
+          exit(bad.empty? ? 0 : 1)
